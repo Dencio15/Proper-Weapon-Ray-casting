@@ -1,0 +1,5 @@
+Reference integration: Spread Mode 0=original, 1=distributed radius (default), 2=zero spread. Scale 0..2 applies in mode 1. F9 > Aiming saves these to [Spread].
+F9 > Recoil: Mode 0=up and sideways, 1=up only, 2=all directions. Existing strength and spring recovery remain.
+The spread hook is local-player only and skips UltimateFP. It checks the original six bytes at 0x740595 and refuses incompatible patches. Do not install standalone spreadfix alongside it.
+This is a selected behavior adaptation, not a complete port of WeaponRecoilAuto: tap mode, animation-group overrides and drive-by recoil are not implemented. Visible weapon/sight posing is not implemented.
+Built with MSVC x86. Four existing math/menu-state tests passed. Live gameplay behavior has not been tested. Backups were made before installation; restart GTA to load the new binary.

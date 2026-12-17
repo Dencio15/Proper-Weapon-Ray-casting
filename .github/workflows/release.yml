@@ -21,15 +21,37 @@ jobs:
 
       - name: Build aimfix.asi
         shell: cmd
-        run: cl /nologo /LD /O2 /MT /W4 /EHsc /std:c++17 src\aimfix.cpp /Fe:aimfix.asi /link /DLL
+        run: build.cmd
+
+      - name: Check leaning math
+        shell: cmd
+        run: cl /nologo /O2 /MT /W4 /WX /EHsc /std:c++17 tests\lean_math_test.cpp /Fe:lean_math_test.exe && lean_math_test.exe
+
+      - name: Check weapon recoil
+        shell: cmd
+        run: cl /nologo /O2 /MT /W4 /WX /EHsc /std:c++17 tests\recoil_math_test.cpp /Fe:recoil_math_test.exe && recoil_math_test.exe
+
+      - name: Check settings menu input
+        shell: cmd
+        run: cl /nologo /O2 /MT /W4 /WX /EHsc /std:c++17 tests\menu_state_test.cpp /Fe:menu_state_test.exe && menu_state_test.exe
+
+      - name: Check setting previews
+        shell: cmd
+        run: cl /nologo /O2 /MT /W4 /WX /EHsc /std:c++17 tests\preview_math_test.cpp /Fe:preview_math_test.exe && preview_math_test.exe
+
+      - name: Check ImGui controls and persistence
+        shell: cmd
+        run: cl /nologo /O2 /MT /W4 /WX /EHsc /std:c++17 /Ithird_party\imgui tests\menu_ui_test.cpp third_party\imgui\imgui.cpp third_party\imgui\imgui_draw.cpp third_party\imgui\imgui_tables.cpp third_party\imgui\imgui_widgets.cpp third_party\imgui\backends\imgui_impl_dx9.cpp third_party\imgui\backends\imgui_impl_win32.cpp /Fe:menu_ui_test.exe /link d3d9.lib user32.lib && menu_ui_test.exe
 
       - name: Package
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force package/models/txd | Out-Null
-          Copy-Item aimfix.asi package/
+          Copy-Item files/aimfix.asi, files/aimfix.ini package/
           Copy-Item files/models/txd/aimfix.txd package/models/txd/
-          Copy-Item README.md, LICENSE package/
+          Copy-Item README.md package/
+          Copy-Item third_party/imgui/LICENSE.txt package/ImGui-LICENSE.txt
+          if (Test-Path LICENSE) { Copy-Item LICENSE package/ }
           Compress-Archive -Path package/* -DestinationPath "aimfix-${{ github.ref_name }}.zip"
 
       - uses: actions/upload-artifact@v4

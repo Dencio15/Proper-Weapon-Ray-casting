@@ -15,10 +15,11 @@
 // Raycasts use GTA's collision models (CWorld::ProcessLineOfSight), which is what bullets hit;
 // the visible mesh can differ slightly from collision.
 //
-// Settings: aimfix.ini next to gta_sa.exe (created with defaults on first run).
+// Settings: F9 in-game menu; aimfix.ini is only the persistent backing store.
 // Marker texture: models\txd\aimfix.txd (make_aimfix_txd.py).
 
 #define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
 #include <windows.h>
 #include <cmath>
 #include <cstdarg>
@@ -27,20 +28,20 @@
 #include <cstdlib>
 #include <cstring>
 #include <share.h>
+#include <vector>
+#include <d3d9.h>
+#include "../third_party/imgui/imgui.h"
+#include "../third_party/imgui/backends/imgui_impl_dx9.h"
+#include "../third_party/imgui/backends/imgui_impl_win32.h"
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "d3d9.lib")
+extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
 namespace {
 
 // --- math ---
 
-struct CVector {
-    float x, y, z;
-};
-
-CVector Add(const CVector& a, const CVector& b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
-CVector Sub(const CVector& a, const CVector& b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
-CVector Mul(const CVector& a, float s) { return {a.x * s, a.y * s, a.z * s}; }
-float Dot(const CVector& a, const CVector& b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
-float Length(const CVector& a) { return std::sqrt(Dot(a, a)); }
+#include "lean_math.h"
 
 struct CColPoint {
     CVector point;
@@ -112,19 +113,31 @@ constexpr int kBoneRightWrist = 24;
 constexpr unsigned kCamActive = 0x59, kCams = 0x174, kCamSize = 0x238, kCamMode = 0x0C;
 
 // Collision flags FireInstantHit uses for the shot (0x7406FA)
-bool ShotLineOfSight(const CVector& from, const CVector& to, CColPoint& col, void* ignore) {
+bool ShotLineOfSight(const CVector& from, const CVector& to, CColPoint& col, void* ignore, bool shootThrough=true) {
     void*& ignoreEntity = *reinterpret_cast<void**>(kIgnoreEntity);
     void* const old = ignoreEntity;
     ignoreEntity = ignore;
     void* entity = nullptr;
-    const bool hit = ProcessLineOfSight(from, to, col, entity, true, true, true, true, true, false, false, true);
+    const bool hit = ProcessLineOfSight(from, to, col, entity, true, true, true, true, true, false, false, shootThrough);
     ignoreEntity = old;
     return hit;
 }
 
 // --- settings (aimfix.ini) ---
 
+struct WeaponCalibration { CVector muzzle {}; };
+WeaponCalibration g_weaponCalibration[47] {};
+
 struct Settings {
+    bool lean = true;
+    int leanLeft = 'Q', leanRight = 'E';
+    float leanBody = 18.0f, leanCamera = 0.30f, leanRoll = 6.0f, leanTime = 0.15f;
+    int spreadMode=1, recoilMode=0;
+    float spreadScale=1.0f;
+    bool patternRecoil=true;
+    bool recoil=true;
+    float recoilStrength=1, recoilSideways=0.2f, recoilRecovery=18;
+    bool debug = false;
     bool alignShots = true;
     bool fromMuzzle = true;
     bool marker = true;
@@ -170,6 +183,11 @@ void LoadSettings() {
         FILE* f = nullptr;
         if (fopen_s(&f, path, "w") == 0 && f) {
             fputs("; aimfix.asi settings\n"
+                  "[Lean]\n"
+                  "Enabled=1\n"
+                  "; hold Q/E while aiming in third person; Windows virtual-key codes\n"
+                  "LeftKey=81\nRightKey=69\n"
+                  "BodyDegrees=18\nCameraOffset=0.30\nCameraRollDegrees=6\nTransitionMs=150\n\n"
                   "[Aim]\n"
                   "; 1 = shots fire from the weapon toward what is under the crosshair (cover in\n"
                   ";     front of the gun blocks them); 0 = GTA default, shots fire from the camera\n"
@@ -204,12 +222,52 @@ void LoadSettings() {
                   "; thickness in metres, lifetime in ms, opacity 0-255\n"
                   "Radius=0.02\n"
                   "TimeMs=300\n"
-                  "Alpha=200\n",
+                  "Alpha=200\n\n"
+                  "[Recoil]\nEnabled=1\nStrength=1\nSideways=0.2\nRecovery=18\n\n"
+                  "[Debug]\nEnabled=0\n",
                   f);
             fclose(f);
         }
     }
+    g_cfg.lean = GetPrivateProfileIntA("Lean", "Enabled", 1, path) != 0;
+    g_cfg.leanLeft = GetPrivateProfileIntA("Lean", "LeftKey", 'Q', path);
+    g_cfg.leanRight = GetPrivateProfileIntA("Lean", "RightKey", 'E', path);
+    if (g_cfg.leanLeft < 1 || g_cfg.leanLeft > 254) g_cfg.leanLeft = 'Q';
+    if (g_cfg.leanRight < 1 || g_cfg.leanRight > 254) g_cfg.leanRight = 'E';
+    auto leanFloat = [path](const char* key, float def, float low, float high) {
+        const float value = IniFloat(path, "Lean", key, def);
+        return std::isfinite(value) ? Clamp(value, low, high) : def;
+    };
+    g_cfg.leanBody = leanFloat("BodyDegrees", 18.0f, 0.0f, 30.0f);
+    g_cfg.leanCamera = leanFloat("CameraOffset", 0.30f, 0.0f, 0.60f);
+    g_cfg.leanRoll = leanFloat("CameraRollDegrees", 6.0f, 0.0f, 15.0f);
+    g_cfg.leanTime = leanFloat("TransitionMs", 150.0f, 30.0f, 1000.0f) / 1000.0f;
+    g_cfg.patternRecoil=GetPrivateProfileIntA("Recoil","Pattern",1,path)!=0;
+    g_cfg.recoil=GetPrivateProfileIntA("Recoil","Enabled",1,path)!=0;
+    g_cfg.spreadMode=static_cast<int>(Clamp(static_cast<float>(GetPrivateProfileIntA("Spread","Mode",1,path)),0,2));
+    g_cfg.recoilMode=static_cast<int>(Clamp(static_cast<float>(GetPrivateProfileIntA("Recoil","Mode",0,path)),0,2));
+    const float spreadScale=IniFloat(path,"Spread","Scale",1);
+    g_cfg.spreadScale=std::isfinite(spreadScale)?Clamp(spreadScale,0,2):1;
+
+    auto recoilFloat=[path](const char* key,float def,float low,float high) {
+        const float value=IniFloat(path,"Recoil",key,def);
+        return std::isfinite(value)?Clamp(value,low,high):def;
+    };
+    g_cfg.recoilStrength=recoilFloat("Strength",1,0,3);
+    g_cfg.recoilSideways=recoilFloat("Sideways",0.2f,0,0.5f);
+    g_cfg.recoilRecovery=recoilFloat("Recovery",18,8,30);
+    g_cfg.debug=GetPrivateProfileIntA("Debug","Enabled",0,path)!=0;
     g_cfg.alignShots = GetPrivateProfileIntA("Aim", "AlignShots", 1, path) != 0;
+    for (int weapon=22; weapon<=34; ++weapon) {
+        char section[32]; snprintf(section,sizeof section,"Weapon%d",weapon);
+        float* components[]={&g_weaponCalibration[weapon].muzzle.x,&g_weaponCalibration[weapon].muzzle.y,&g_weaponCalibration[weapon].muzzle.z};
+        const char* keys[]={"MuzzleX","MuzzleY","MuzzleZ"};
+        for(int axis=0;axis<3;++axis) {
+            const float v=IniFloat(path,section,keys[axis],0);
+            *components[axis]=std::isfinite(v)?Clamp(v,-0.5f,0.5f):0;
+        }
+    }
+
     char from[16];
     GetPrivateProfileStringA("Aim", "ShotFrom", "Muzzle", from, sizeof from, path);
     g_cfg.fromMuzzle = _stricmp(from, "Origin") != 0;
@@ -288,6 +346,9 @@ CVector SafeShotStart(void* ped, const CVector& origin) {
 
 // --- 1. shot alignment hook ---
 
+bool UltimateFirstPerson();
+void NotifyAimedShot(uint8_t* shooter);
+
 CamTargetFn g_chainedCamTarget = nullptr;
 
 // FireInstantHit keeps the shooting ped in EBP (IsPlayer(ebp) at 0x74034A, vehicle/flags at
@@ -299,7 +360,9 @@ bool ShooterIsLocalPlayer() { return g_shooter && g_shooter == FindPlayerPed(0);
 
 void __fastcall CamTargetHook(void* camera, void*, float range, CVector source, CVector* camSource, CVector* target) {
     g_chainedCamTarget(camera, range, source, camSource, target);
+    if(camSource && target)NotifyAimedShot(g_shooter);
     if (!camSource || !target || !g_cfg.alignShots) return;
+    if (UltimateFirstPerson()) return;  // keep UltimateFP's native ADS/lean shot path
     if (!ShooterIsLocalPlayer()) return;  // remote players / NPCs: leave their shots alone
     bool aimHit;
     CVector aimPoint;
@@ -323,6 +386,9 @@ bool MuzzlePosition(uint8_t* ped, CVector& muzzle) {
     const uint8_t* info = GetWeaponInfo(type, GetWeaponSkill(ped, type));
     if (!info) return false;
     muzzle = *reinterpret_cast<const CVector*>(info + kWeaponInfoFireOffset);
+    // Calibration is local to the player's weapon; remote synced shots retain their origin.
+    if (ped == FindPlayerPed(0) && type >= 22 && type <= 34)
+        muzzle = Add(muzzle, g_weaponCalibration[type].muzzle);
     GetTransformedBonePosition(ped, muzzle, kBoneRightWrist, false);
     return true;
 }
@@ -386,10 +452,12 @@ __declspec(naked) void HipLosStub() {
 // --- 2. shot prediction ---
 
 struct ShotPrediction {
-    bool blocked;
-    CVector impact;
-    CVector normal;
+    bool blocked=false,hit=false,barrelHit=false,barrelBlocked=false,solidHit=false;
+    CVector impact{},normal{},start{},target{},camera{},aimPoint{},muzzle{},barrelImpact{},solidImpact{};
+    const char* reason="Not aiming";
 };
+ShotPrediction g_debugShot;
+bool g_debugValid=false;
 
 int CameraMode() {
     const auto* camera = reinterpret_cast<const uint8_t*>(kTheCamera);
@@ -398,24 +466,22 @@ int CameraMode() {
     return *reinterpret_cast<const uint16_t*>(camera + kCams + active * kCamSize + kCamMode);
 }
 
+#include "lean.h"
+
 // Mirrors CTaskSimpleUseGun::FireGun (origin) + CWeapon::FireInstantHit (target, raycast).
 // Returns false when the player is not aiming an instant hit weapon.
 bool PredictShot(ShotPrediction& out) {
-    out.blocked = false;
-    // FireInstantHit uses the camera target in modes 53/55/65/49; 55 (drive-by) and 49 fire
-    // through other tasks, where this origin estimate would be wrong, so only 53 and 65.
-    const int mode = CameraMode();
-    if (mode != 53 && mode != 65) return false;
-    if (*reinterpret_cast<const uint8_t*>(kPlayerInFocus) != 0) return false;
-
-    uint8_t* ped = FindPlayerPed(0);
-    if (!ped) return false;
-    const int8_t slot = *reinterpret_cast<int8_t*>(ped + kPedActiveSlot);
-    if (slot < 0 || slot > 12) return false;
-    const int type = *reinterpret_cast<int*>(ped + kPedWeapons + slot * 0x1C);
-    const uint8_t* info = GetWeaponInfo(type, GetWeaponSkill(ped, type));
-    if (!info || *reinterpret_cast<const int*>(info + kWeaponInfoFireType) != 1) return false;  // instant hit only
-
+    out={};
+    if(UltimateFirstPerson()){out.reason="UltimateFP first-person path";return false;}
+    const int mode=CameraMode();
+    if(mode!=53 && mode!=65){out.reason="Camera is not in weapon aim mode";return false;}
+    if(*reinterpret_cast<const uint8_t*>(kPlayerInFocus)!=0){out.reason="Player focus is not local player";return false;}
+    uint8_t* ped=FindPlayerPed(0);if(!ped){out.reason="No player";return false;}
+    const int8_t slot=*reinterpret_cast<int8_t*>(ped+kPedActiveSlot);
+    if(slot<0 || slot>12){out.reason="No active weapon slot";return false;}
+    const int type=*reinterpret_cast<int*>(ped+kPedWeapons+slot*0x1C);
+    const uint8_t* info=GetWeaponInfo(type,GetWeaponSkill(ped,type));
+    if(!info || *reinterpret_cast<const int*>(info+kWeaponInfoFireType)!=1){out.reason="Weapon is not instant-hit";return false;}
     // Weapon origin, as FireGun passes it to Fire(): wrist bone raised by fireOffset.z + 0.15
     const CVector fireOffset = *reinterpret_cast<const CVector*>(info + kWeaponInfoFireOffset);
     CVector origin;
@@ -431,25 +497,33 @@ bool PredictShot(ShotPrediction& out) {
     // Same camera target and range FireInstantHit uses (range * 3.0 at 0x740390)
     const float range = *reinterpret_cast<const float*>(info + kWeaponInfoRange) * 3.0f;
     CVector camSource, farTarget;
-    CamTargetOriginal(reinterpret_cast<void*>(kTheCamera), range, origin, &camSource, &farTarget);
+    const auto cameraTarget=g_chainedCamTarget?g_chainedCamTarget:CamTargetOriginal;
+    cameraTarget(reinterpret_cast<void*>(kTheCamera), range, origin, &camSource, &farTarget);
 
-    bool aimHit;
-    CVector aimPoint;
-    // Without the hook (or with AlignShots=0) the game shoots from the camera: nothing to show
-    if (!g_shotHookInstalled || !g_cfg.alignShots) return false;
-    const CVector start = SafeShotStart(ped, ShotStart(ped, origin));  // same start the shot hook will use
-    const CVector target = AimTarget(start, camSource, farTarget, ped, aimHit, aimPoint);
 
-    CColPoint col;
-    if (!ShotLineOfSight(start, target, col, ped)) return true;  // bullet flies clear
-
-    // Blocked if the bullet stops before what the crosshair is on (or anywhere, if the
-    // crosshair is on nothing)
-    const float impactDist = Length(Sub(col.point, start));
-    const float aimDist = aimHit ? Length(Sub(aimPoint, start)) : 1e9f;
-    out.blocked = impactDist < aimDist - g_cfg.tolerance;
-    out.impact = col.point;
-    out.normal = col.normal;
+    if(!g_shotHookInstalled){out.reason="Shot alignment hook is not installed";return false;}
+    bool aimHit=false;CVector aimPoint;
+    out.start=g_cfg.alignShots?SafeShotStart(ped,ShotStart(ped,origin)):camSource;
+    out.target=AimTarget(out.start,camSource,farTarget,ped,aimHit,aimPoint);
+    out.camera=camSource;out.aimPoint=aimPoint;
+    CColPoint col{};
+    out.hit=ShotLineOfSight(out.start,out.target,col,ped);
+    out.impact=out.hit?col.point:out.target;out.normal=out.hit?col.normal:CVector{};
+    const float aimDist=aimHit?Length(Sub(aimPoint,out.start)):1e9f;
+    out.blocked=ShotIsBlocked(out.hit,Length(Sub(out.impact,out.start)),aimDist,g_cfg.tolerance);
+    out.muzzle=origin;MuzzlePosition(ped,out.muzzle);
+    if(g_cfg.debug) {
+        bool barrelAimHit=false;CVector barrelAim;
+        const auto barrelTarget=AimTarget(out.muzzle,camSource,farTarget,ped,barrelAimHit,barrelAim);
+        out.barrelHit=ShotLineOfSight(out.muzzle,barrelTarget,col,ped);
+        out.barrelImpact=out.barrelHit?col.point:barrelTarget;
+        out.barrelBlocked=ShotIsBlocked(out.barrelHit,Length(Sub(out.barrelImpact,out.muzzle)),
+            barrelAimHit?Length(Sub(barrelAim,out.muzzle)):1e9f,g_cfg.tolerance);
+        out.solidHit=ShotLineOfSight(out.muzzle,barrelTarget,col,ped,false);
+        out.solidImpact=out.solidHit?col.point:barrelTarget;
+    }
+    out.reason=out.blocked?"Selected shot is blocked":"Selected shot is clear";
+    if(!g_cfg.alignShots)out.reason="Alignment off: shots start at camera";
     return true;
 }
 
@@ -498,14 +572,16 @@ bool g_markerShown = false;  // X drawn this frame (the crosshair is skipped nex
 
 void UpdateAndDrawMarker() {
     g_markerShown = false;
+    if(!g_cfg.marker && !g_cfg.debug)return;
+    ShotPrediction shot;
+    const bool aiming=PredictShot(shot);
+    if(g_cfg.debug){g_debugShot=shot;g_debugValid=aiming;}
     if (!g_cfg.marker) return;
     if (!g_marker.textureTried) LoadMarkerTexture();
     if (!g_marker.sprite.texture) return;
 
     const float dt = FrameSeconds();
-    ShotPrediction shot;
-    const bool aiming = PredictShot(shot);
-    const bool show = aiming && shot.blocked;
+    const bool show = aiming && g_cfg.alignShots && shot.blocked;
 
     if (show) {
         // Lift off the surface so it never sinks into it; smooth small moves, snap big jumps
@@ -553,11 +629,17 @@ void __cdecl CrosshairHook() {
 // Render2dStuff -> CHud::Draw; the marker is drawn right after the HUD
 uintptr_t g_hudDraw = 0;
 void EnsureShotLosHook();
+void InstallRuntimeHooks();
+#include "menu.h"
 
 void __cdecl HudDrawHook() {
+    InstallRuntimeHooks();
+    UpdateMenu();
     reinterpret_cast<void(__cdecl*)()>(g_hudDraw)();
+    InstallLeanHooks();
     EnsureShotLosHook();
     UpdateAndDrawMarker();
+    DrawMenu();
 }
 
 // --- install ---
@@ -605,19 +687,30 @@ void EnsureShotLosHook() {
     KeepCallHook(kHipLosCall, reinterpret_cast<void*>(&HipLosStub), g_chainedHipLos, "tracer (hipfire)");
 }
 
-DWORD WINAPI InitThread(LPVOID) {
-    // Let samp.dll (if any) apply its patches first so redirects of these calls get chained.
-    for (int i = 0; i < 300 && !GetModuleHandleA("samp.dll"); ++i) Sleep(100);
-    Sleep(2000);
+#include "spread.h"
+
+void InstallRuntimeHooks() {
+    static bool installed = false;
+    if (installed) return;
+    installed = true;
+    InstallRecoilHooks();
+    InstallSpreadHook();
+    if(uintptr_t prev=RedirectCall(0x53BF44,reinterpret_cast<void*>(&MenuFrontendHook),"menu Escape guard"))g_menuFrontend=reinterpret_cast<MenuFrontendFn>(prev);
     if (uintptr_t prev = RedirectCall(kCamTargetCall, reinterpret_cast<void*>(&CamTargetStub), "shot alignment")) {
         g_chainedCamTarget = reinterpret_cast<CamTargetFn>(prev);
         g_shotHookInstalled = true;
     }
-    if (uintptr_t prev = RedirectCall(kHudDrawCall, reinterpret_cast<void*>(&HudDrawHook), "marker")) {
-        g_hudDraw = prev;
-    }
     if (uintptr_t prev = RedirectCall(kCrosshairCall, reinterpret_cast<void*>(&CrosshairHook), "crosshair")) {
         g_drawCrosshairs = prev;
+    }
+    Log("runtime ready: F9 opens settings; no SA-MP startup wait");
+}
+
+DWORD WINAPI InitThread(LPVOID) {
+    // Install the bootstrap immediately; gameplay hooks are installed on the first HUD frame.
+    // Later ASIs can chain this hook, and bullet/crosshair hooks still handle late SA-MP patches.
+    if (uintptr_t prev = RedirectCall(kHudDrawCall, reinterpret_cast<void*>(&HudDrawHook), "HUD/menu")) {
+        g_hudDraw = prev;
     }
     return 0;
 }
